@@ -1,1 +1,1532 @@
+name: Build CpuUnlock APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate project files
+        run: |
+          mkdir -p proj
+          cat > proj/settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "CpuUnlock"
+          include(":app")
+          EOF
+          mkdir -p proj
+          cat > proj/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p proj
+          cat > proj/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF
+          mkdir -p proj/app
+          cat > proj/app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
 
+          base.archivesName.set("CpuUnlock")
+
+          android {
+              namespace = "com.example.cpuunlock"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.cpuunlock"
+                  minSdk = 21          // Android 5.0+
+                  targetSdk = 34
+                  versionCode = 4
+                  versionName = "2.0.0"
+              }
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p proj/app/src/main
+          cat > proj/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="CpuUnlock"
+                  android:theme="@android:style/Theme.DeviceDefault">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/cpuunlock
+          cat > proj/app/src/main/java/com/example/cpuunlock/BootReceiver.kt <<'EOF'
+          package com.example.cpuunlock
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          /** Áp dụng lại cấu hình đã lưu sau khi khởi động máy (nếu người dùng bật). */
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+                  val prefs = context.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                  if (!prefs.getBoolean("boot", true)) return
+                  val script = prefs.getString("script", null) ?: return
+
+                  val pending = goAsync()
+                  Thread {
+                      Root.run(script)
+                      pending.finish()
+                      // Áp dụng lần nữa sau ít giây vì một số ROM ghi đè giá trị lúc boot (best effort)
+                      Thread.sleep(20_000)
+                      Root.run(script)
+                  }.start()
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/cpuunlock
+          cat > proj/app/src/main/java/com/example/cpuunlock/Cpu.kt <<'EOF'
+          package com.example.cpuunlock
+
+          import kotlin.math.abs
+
+          /** Một cụm CPU (cluster) dùng chung 1 policy cpufreq. Tần số tính bằng kHz. */
+          data class Cluster(
+              val path: String,
+              val cpus: List<Int>,
+              val freqs: List<Long>,
+              val govs: List<String>,
+              val curMin: Long,
+              val curMax: Long,
+              val curGov: String,
+              val hwMax: Long
+          )
+
+          /** Lựa chọn áp dụng cho một cụm. */
+          data class Sel(val c: Cluster, val mn: Long, val mx: Long, val gov: String)
+
+          object Cpu {
+              private val SCAN = listOf(
+                  "B=/sys/devices/system/cpu",
+                  "D=\$(ls -d \$B/cpufreq/policy* 2>/dev/null)",
+                  "[ -z \"\$D\" ] && D=\$(ls -d \$B/cpu[0-9]*/cpufreq 2>/dev/null)",
+                  "r() { cat \"\$p/\$1\" 2>/dev/null; }",
+                  "for p in \$D; do",
+                  "echo \"P|\$p|\$(r related_cpus)|\$(r scaling_available_frequencies)|\$(r scaling_available_governors)|\$(r scaling_min_freq)|\$(r scaling_max_freq)|\$(r scaling_governor)|\$(r cpuinfo_min_freq)|\$(r cpuinfo_max_freq)\"",
+                  "done"
+              ).joinToString("\n")
+
+              private val WS = Regex("\\s+")
+
+              fun scan(): List<Cluster> =
+                  Root.run(SCAN).lines().filter { it.startsWith("P|") }.mapNotNull { line ->
+                      val f = line.split("|")
+                      if (f.size < 10) return@mapNotNull null
+
+                      val cpus = f[2].trim().split(WS).mapNotNull { it.toIntOrNull() }.sorted()
+                      if (cpus.isEmpty()) return@mapNotNull null
+
+                      var freqs = f[3].trim().split(WS).mapNotNull { it.toLongOrNull() }
+                      if (freqs.isEmpty()) freqs = listOf(f[8], f[9]).mapNotNull { it.trim().toLongOrNull() }
+                      freqs = freqs.distinct().sorted()
+                      if (freqs.isEmpty()) return@mapNotNull null
+
+                      val curGov = f[7].trim()
+                      val govs = f[4].trim().split(WS).filter { it.isNotEmpty() }.ifEmpty { listOf(curGov) }
+
+                      Cluster(
+                          path = f[1],
+                          cpus = cpus,
+                          freqs = freqs,
+                          govs = govs,
+                          curMin = f[5].trim().toLongOrNull() ?: 0L,
+                          curMax = f[6].trim().toLongOrNull() ?: 0L,
+                          curGov = curGov,
+                          hwMax = f[9].trim().toLongOrNull() ?: 0L
+                      )
+                  }.distinctBy { it.cpus }.sortedBy { it.cpus.first() }
+
+              // Dùng ký tự § thay cho $ để tránh Kotlin hiểu nhầm là biến; thay lại khi chạy.
+              private val DEEP = """
+          # bật lại các nhân CPU đang bị tắt
+          for c in /sys/devices/system/cpu/cpu[0-9]*; do [ -e §c/online ] && echo 1 > §c/online 2>/dev/null; done
+          # gỡ giới hạn tần số kiểu Samsung (nếu có)
+          [ -e /sys/power/cpufreq_max_limit ] && echo -1 > /sys/power/cpufreq_max_limit 2>/dev/null
+          [ -e /sys/power/cpufreq_min_limit ] && echo -1 > /sys/power/cpufreq_min_limit 2>/dev/null
+          # nâng trần xung GPU và bus lên mức cao nhất (chỉ nâng trần, máy vẫn tự hạ xung khi nhàn rỗi)
+          for d in /sys/class/devfreq/*; do
+            [ -e §d/max_freq ] || continue
+            m=0
+            for f in §(cat §d/available_frequencies 2>/dev/null); do [ §f -gt §m ] && m=§f; done
+            [ §m -gt 0 ] && echo §m > §d/max_freq 2>/dev/null
+          done
+          """.trimIndent().replace('§', '$')
+
+              /** Mở khóa sâu: bật nhân, gỡ giới hạn Samsung, nâng trần GPU/bus. Chỉ dùng lệnh có sẵn của Android. */
+              fun deep(): String = DEEP
+
+              /** Đọc trần xung hiện tại của GPU/bus để khôi phục sau này. */
+              fun devMax(): String = Root.run(
+                  "for d in /sys/class/devfreq/*; do [ -e \$d/max_freq ] && echo \"D|\$d|\$(cat \$d/max_freq)\"; done"
+              ).lines().filter { it.startsWith("D|") }.joinToString("\n")
+
+              /** Sinh lệnh trả trần xung GPU/bus về giá trị đã lưu. */
+              fun devRestore(saved: String): String = saved.lines().mapNotNull { l ->
+                  val f = l.split("|")
+                  if (f.size == 3 && f[2].trim().toLongOrNull() != null)
+                      "echo ${f[2].trim()} > ${f[1]}/max_freq 2>/dev/null"
+                  else null
+              }.joinToString("\n")
+
+              /** Sinh script shell áp dụng các lựa chọn (cần chạy bằng root). */
+              fun script(sels: List<Sel>, lock: Boolean): String = sels.joinToString("\n") { s ->
+                  val p = s.c.path
+                  val files = "$p/scaling_governor $p/scaling_min_freq $p/scaling_max_freq"
+                  buildList {
+                      add("chmod 644 $files")
+                      add("echo ${s.gov} > $p/scaling_governor")
+                      // ghi max → min → max để hợp lệ dù tăng hay giảm dải tần
+                      add("echo ${s.mx} > $p/scaling_max_freq")
+                      add("echo ${s.mn} > $p/scaling_min_freq")
+                      add("echo ${s.mx} > $p/scaling_max_freq")
+                      if (lock) add("chmod 444 $files")
+                  }.joinToString("\n")
+              }
+
+              /** Kiểm tra giá trị đọc lại có khớp lựa chọn không (cho phép lệch nhỏ do kernel làm tròn). */
+              fun matches(a: Cluster, s: Sel): Boolean =
+                  a.curGov == s.gov &&
+                      abs(a.curMax - s.mx) <= s.mx / 20 &&
+                      abs(a.curMin - s.mn) <= maxOf(s.mn / 20, 1000L)
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/cpuunlock
+          cat > proj/app/src/main/java/com/example/cpuunlock/MainActivity.kt <<'EOF'
+          package com.example.cpuunlock
+
+          import android.app.Activity
+          import android.app.ActivityManager
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.ApplicationInfo
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.SpannableString
+          import android.text.Spanned
+          import android.text.style.ForegroundColorSpan
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.ArrayAdapter
+          import android.widget.CheckBox
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import kotlin.math.abs
+
+          private fun List<Long>.near(v: Long): Int =
+              indices.minByOrNull { abs(this[it] - v) } ?: 0
+
+          class MainActivity : Activity() {
+
+              private class CoreRow(val value: TextView, val fill: View, val rest: View)
+              private class Ui(val c: Cluster, val min: Spinner, val max: Spinner, val gov: Spinner)
+
+              private val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
+              private val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
+              private val MUTED = clr(0xFFB9B0D9)
+              private val PURPLE = clr(0xFFA855F7)
+              private val GREEN = clr(0xFF34D399)
+              private val RED = clr(0xFFF87171)
+              private val BLUE = clr(0xFF38BDF8)
+              private val AMBER = clr(0xFFFBBF24)
+              private val WS = Regex("\\s+")
+
+              // đọc xung hiện tại của từng nhân (chỉ có ở máy thật)
+              private val FREQ = "for d in /sys/devices/system/cpu/cpu[0-9]*; do n=\${d##*cpu}; " +
+                  "if [ -r \$d/cpufreq/scaling_cur_freq ]; then echo \"F \$n \$(cat \$d/cpufreq/scaling_cur_freq)\"; fi; done\n"
+
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var prefs: SharedPreferences
+              private lateinit var frame: FrameLayout
+
+              // trạng thái
+              private var clusters: List<Cluster> = emptyList()
+              private var rooted = false
+              private var probed = false
+              private var busy = false
+              private var busyText = ""
+              private var warn = ""
+              private var status = ""
+              private var pill = ""
+              private var resumed = false
+              private var screen = 0
+              private var gen = 0
+
+              // màn hình chính
+              private lateinit var statusTv: TextView
+              private lateinit var pillTv: TextView
+              private lateinit var toggle: ToggleView
+              private lateinit var rootTv: TextView
+              private lateinit var grantTv: TextView
+              private lateinit var cpuTv: TextView
+              private val tiles = mutableMapOf<String, LinearLayout>()
+              private val tileAccent = mutableMapOf<String, Int>()
+
+              // màn hình theo dõi
+              private val rows = mutableMapOf<Int, CoreRow>()
+              private val lastStat = HashMap<Int, Pair<Long, Long>>()
+              private var ramRow: CoreRow? = null
+              private var coresBox: LinearLayout? = null
+              private var cpuHint: TextView? = null
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun hasCpu() = clusters.isNotEmpty()
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  window.statusBarColor = clr(0xFF0B0420)
+                  window.navigationBarColor = clr(0xFF07020F)
+                  frame = FrameLayout(this).apply {
+                      background = GradientDrawable(
+                          GradientDrawable.Orientation.TOP_BOTTOM,
+                          intArrayOf(clr(0xFF0B0420), clr(0xFF160A3F), clr(0xFF07020F))
+                      )
+                  }
+                  setContentView(frame)
+                  showHome()
+                  checkRoot()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  resumed = true
+                  startPoll()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  resumed = false
+                  gen++
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onBackPressed() {
+                  if (screen != 0) showHome() else super.onBackPressed()
+              }
+
+              // ================= Tiện ích dựng giao diện =================
+
+              private fun tv(t: CharSequence, sp: Float, color: Int = Color.WHITE, bold: Boolean = false) =
+                  TextView(this).apply {
+                      text = t
+                      textSize = sp
+                      setTextColor(color)
+                      if (bold) typeface = Typeface.DEFAULT_BOLD
+                  }
+
+              private fun lp(w: Int, h: Int, weight: Float = 0f, top: Int = 0) =
+                  LinearLayout.LayoutParams(w, h, weight).apply { topMargin = dp(top) }
+
+              private fun brand(): SpannableString {
+                  val s = SpannableString("CpuUnlock")
+                  s.setSpan(ForegroundColorSpan(Color.WHITE), 0, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  s.setSpan(ForegroundColorSpan(PURPLE), 3, 9, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  return s
+              }
+
+              private fun page(): LinearLayout = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  setPadding(dp(16), dp(20), dp(16), dp(28))
+              }
+
+              private fun glassCard(): LinearLayout = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  setPadding(dp(18), dp(14), dp(18), dp(16))
+                  background = glass(this@MainActivity, 22, clr(0xFF5B34C9), clr(0x66150B3D), clr(0x66241352))
+              }
+
+              private fun setScreen(content: View) {
+                  frame.removeAllViews()
+                  frame.addView(ScrollView(this).apply {
+                      overScrollMode = View.OVER_SCROLL_NEVER
+                      addView(content)
+                  })
+              }
+
+              private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+
+              private fun version(): String = try {
+                  packageManager.getPackageInfo(packageName, 0).versionName ?: "2.0.0"
+              } catch (e: Exception) {
+                  "2.0.0"
+              }
+
+              private fun topBar(title: String): View {
+                  val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  bar.addView(tv("‹", 32f, Color.WHITE, true).apply {
+                      setPadding(dp(4), 0, dp(16), dp(4))
+                      setOnClickListener { showHome() }
+                  })
+                  bar.addView(tv(title, 20f, Color.WHITE, true))
+                  return bar
+              }
+
+              // ================= Màn hình chính =================
+
+              private fun showHome() {
+                  screen = 0
+                  gen++
+                  val box = page()
+
+                  // --- đầu trang ---
+                  val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  head.addView(IconView(this, Glyph.LOCKCHIP, PURPLE), lp(dp(54), dp(54)))
+                  val titles = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(12), 0, dp(8), 0)
+                  }
+                  titles.addView(tv(brand(), 26f, bold = true))
+                  titles.addView(tv("Mở khóa hiệu năng, làm mượt giả lập & cloud phone", 12f, MUTED))
+                  head.addView(titles, lp(0, WRAP, 1f))
+                  val gear = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER
+                      background = glass(this@MainActivity, 14, clr(0xFF6D3FE0), clr(0x55241257))
+                      setOnClickListener { showSettings() }
+                  }
+                  gear.addView(IconView(this, Glyph.GEAR, Color.WHITE), lp(dp(24), dp(24)))
+                  head.addView(gear, lp(dp(46), dp(46)))
+                  box.addView(head, lp(MATCH, WRAP))
+
+                  // --- thẻ trạng thái ---
+                  val hero = FrameLayout(this).apply {
+                      setPadding(dp(18), dp(18), dp(18), dp(18))
+                      background = glass(this@MainActivity, 26, clr(0xFF4C2BB8), clr(0x99100A36), clr(0x99281060))
+                  }
+                  hero.addView(
+                      ChipHero(this),
+                      FrameLayout.LayoutParams(dp(128), dp(128), Gravity.END or Gravity.CENTER_VERTICAL)
+                  )
+                  val left = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(0, 0, dp(108), 0)
+                  }
+                  val titleRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  titleRow.addView(tv("🚀", 30f))
+                  titleRow.addView(tv(brand(), 22f, bold = true).apply { setPadding(dp(10), 0, 0, 0) })
+                  left.addView(titleRow)
+                  statusTv = tv("", 14f).apply { setPadding(0, dp(10), 0, 0) }
+                  left.addView(statusTv)
+                  pillTv = tv("", 14f, clr(0xFFF0ABFC)).apply {
+                      setPadding(dp(14), dp(8), dp(14), dp(8))
+                      setOnClickListener { if (probed && !rooted && !busy) checkRoot() }
+                  }
+                  left.addView(pillTv, lp(WRAP, WRAP, top = 12))
+                  hero.addView(left)
+                  box.addView(hero, lp(MATCH, WRAP, top = 18))
+
+                  // --- công tắc chính ---
+                  val tcard = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(18), dp(16), dp(18), dp(16))
+                      background = glass(this@MainActivity, 26, clr(0xFF8B5CF6), clr(0x66401D9B), clr(0x331A0B47))
+                  }
+                  tcard.addView(IconView(this, Glyph.BOLT, PURPLE), lp(dp(36), dp(36)))
+                  val tcol = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(14), 0, dp(10), 0)
+                  }
+                  tcol.addView(tv("Mở khóa hiệu năng", 17f, bold = true))
+                  tcol.addView(tv("Làm mượt hệ thống, gỡ giới hạn CPU nếu có", 12f, MUTED))
+                  tcard.addView(tcol, lp(0, WRAP, 1f))
+                  toggle = ToggleView(this)
+                  toggle.onChange = { on -> onToggle(on) }
+                  tcard.addView(toggle, lp(dp(58), dp(32)))
+                  box.addView(tcard, lp(MATCH, WRAP, top = 14))
+
+                  // --- 4 ô chức năng ---
+                  tiles.clear()
+                  val t1 = tile(Glyph.GAUGE, BLUE, "Tối ưu CPU", "Max hiệu năng", "perf") { applyPerf() }
+                  val t2 = tile(Glyph.RAM, GREEN, "Dọn RAM", "Giải phóng bộ nhớ", "ram") { cleanRam() }
+                  val t3 = tile(Glyph.BOLT, AMBER, "Giảm hiệu ứng", "Giao diện mượt hơn", "anim") { toggleAnim() }
+                  val t4 = tile(Glyph.BARS, PURPLE, "Theo dõi hiệu năng", "Real-time", "mon") { showMonitor() }
+                  box.addView(tileRow(t1, t2), lp(MATCH, WRAP, top = 14))
+                  box.addView(tileRow(t3, t4), lp(MATCH, WRAP, top = 12))
+
+                  // --- thông tin ---
+                  val info = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(18), dp(16), dp(18), dp(12))
+                      background = glass(this@MainActivity, 26, clr(0xFF6D3FE0), clr(0x66150B3D), clr(0x66241352))
+                  }
+                  val ih = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  ih.addView(tv("i", 14f, Color.WHITE, true).apply {
+                      gravity = Gravity.CENTER
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(clr(0xFF9333EA))
+                      }
+                  }, lp(dp(30), dp(30)))
+                  ih.addView(tv("Thông tin", 17f, bold = true).apply { setPadding(dp(12), 0, 0, 0) })
+                  info.addView(ih)
+                  rootTv = tv("", 14f, GREEN, true)
+                  grantTv = tv("", 14f, GREEN, true)
+                  cpuTv = tv("", 14f, Color.WHITE, true)
+                  info.addView(infoRow("📱", "Trạng thái root:", rootTv))
+                  info.addView(infoRow("🛡", "Quyền ứng dụng:", grantTv))
+                  info.addView(infoRow("🧩", "Xung CPU:", cpuTv))
+                  info.addView(infoRow("📦", "Phiên bản:", tv("v" + version(), 14f, Color.WHITE, true)))
+                  box.addView(info, lp(MATCH, WRAP, top = 14))
+
+                  // --- chân trang ---
+                  val foot = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(18), dp(16), dp(18), dp(16))
+                      background = glass(this@MainActivity, 24, clr(0xFFA855F7), clr(0x66401D9B), clr(0x33C026D3))
+                  }
+                  foot.addView(tv("☆", 26f, clr(0xFFE879F9)))
+                  foot.addView(tv("Tận hưởng hiệu năng đỉnh cao!", 16f, clr(0xFFF0ABFC), true).apply {
+                      setTypeface(typeface, Typeface.BOLD_ITALIC)
+                      setPadding(dp(14), 0, 0, 0)
+                  })
+                  box.addView(foot, lp(MATCH, WRAP, top = 14))
+                  box.addView(
+                      tv(
+                          "ℹ Giả lập và cloud phone không cho chỉnh xung CPU nên app làm mượt bằng cách giảm hiệu ứng và dọn RAM. " +
+                              "Máy thật đã root thì chỉnh được cả xung CPU.", 11f, MUTED
+                      ).apply { setPadding(dp(4), dp(12), dp(4), 0) }
+                  )
+
+                  setScreen(box)
+                  refreshHome()
+              }
+
+              private fun tile(
+                  icon: Glyph, accent: Int, title: String, sub: String, key: String, onClick: () -> Unit
+              ): LinearLayout {
+                  val t = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(14), dp(14), dp(10), dp(14))
+                      setOnClickListener { onClick() }
+                  }
+                  t.addView(IconView(this, icon, accent), lp(dp(30), dp(30)))
+                  val c = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(10), 0, dp(4), 0)
+                  }
+                  c.addView(tv(title, 14f, Color.WHITE, true))
+                  c.addView(tv(sub, 12f, MUTED))
+                  t.addView(c, lp(0, WRAP, 1f))
+                  t.addView(tv("›", 22f, MUTED))
+                  tiles[key] = t
+                  tileAccent[key] = accent
+                  styleTile(t, accent, false)
+                  return t
+              }
+
+              private fun styleTile(t: View, accent: Int, active: Boolean) {
+                  val a = if (active) 0xFF else 0x99
+                  val stroke = (accent and 0x00FFFFFF) or (a shl 24)
+                  val fill1 = if (active) (accent and 0x00FFFFFF) or 0x55000000 else clr(0x66130B38)
+                  t.background = glass(this, 22, stroke, fill1, clr(0x66241352))
+              }
+
+              private fun tileRow(a: View, b: View) = LinearLayout(this).apply {
+                  addView(a, LinearLayout.LayoutParams(0, MATCH, 1f).apply { rightMargin = dp(6) })
+                  addView(b, LinearLayout.LayoutParams(0, MATCH, 1f).apply { leftMargin = dp(6) })
+              }
+
+              private fun infoRow(icon: String, label: String, value: TextView) = LinearLayout(this).apply {
+                  gravity = Gravity.CENTER_VERTICAL
+                  setPadding(0, dp(10), 0, dp(4))
+                  addView(tv(icon, 16f), lp(dp(34), WRAP))
+                  addView(tv(label, 14f, MUTED), lp(0, WRAP, 1f))
+                  addView(value)
+              }
+
+              private fun summary(): String {
+                  val parts = mutableListOf<String>()
+                  if (prefs.getBoolean("smooth", false)) parts.add("Làm mượt hệ thống")
+                  if (prefs.getBoolean("anim", false)) parts.add("Giảm hiệu ứng")
+                  Mode.of(prefs.getInt("mode", 0))?.let { parts.add("CPU: ${it.label}") }
+                  return if (parts.isEmpty()) "Bật Mở khóa hiệu năng hoặc chọn một chức năng bên dưới."
+                  else "Đang chạy: " + parts.joinToString(" • ")
+              }
+
+              private fun computeStatus() {
+                  when {
+                      busy -> {
+                          status = busyText
+                          pill = "Đang xử lý…"
+                      }
+                      !probed -> {
+                          status = "Đang kiểm tra quyền root…"
+                          pill = "Đang kiểm tra…"
+                      }
+                      !rooted -> {
+                          status = "Chưa có quyền root. Hãy bật root trong cài đặt giả lập/máy ảo rồi cấp quyền cho app. " +
+                              "Dọn RAM vẫn dùng được khi chưa có root."
+                          pill = "↻ Thử lại"
+                      }
+                      !hasCpu() -> {
+                          status = "Máy ảo/giả lập không cho chỉnh xung CPU. " + summary()
+                          pill = "✔ Sẵn sàng (máy ảo)"
+                      }
+                      else -> {
+                          status = summary()
+                          pill = "✔ Sẵn sàng hoạt động"
+                      }
+                  }
+                  if (warn.isNotEmpty() && !busy) status += warn
+              }
+
+              private fun refreshHome() {
+                  computeStatus()
+                  val ready = probed && rooted
+                  statusTv.text = status
+                  pillTv.text = pill
+                  pillTv.setTextColor(if (ready) clr(0xFFF0ABFC) else if (probed) RED else MUTED)
+                  pillTv.background = glass(
+                      this, 18,
+                      if (ready) PURPLE else clr(0xFF6B7280),
+                      clr(0x663B1A8A), clr(0x66240F5C)
+                  )
+                  toggle.checked = probed && prefs.getBoolean("smooth", false)
+                  val active = mapOf(
+                      "perf" to (Mode.of(prefs.getInt("mode", 0)) == Mode.PERF),
+                      "anim" to prefs.getBoolean("anim", false)
+                  )
+                  for ((k, t) in tiles) {
+                      styleTile(t, tileAccent.getValue(k), active[k] == true)
+                      t.alpha = if (k == "perf" && probed && !hasCpu()) 0.5f else 1f
+                  }
+
+                  rootTv.text = if (!probed) "…" else if (rooted) "✔ Đã root" else "✖ Chưa root"
+                  rootTv.setTextColor(if (rooted) GREEN else RED)
+                  grantTv.text = if (!probed) "…" else if (rooted) "✔ Đã cấp" else "✖ Chưa cấp"
+                  grantTv.setTextColor(if (rooted) GREEN else RED)
+                  cpuTv.text = when {
+                      !probed -> "…"
+                      hasCpu() -> "${clusters.size} cụm / ${clusters.sumOf { it.cpus.size }} nhân"
+                      else -> "Không chỉnh được (máy ảo)"
+                  }
+              }
+
+              // ================= Kiểm tra root =================
+
+              private fun checkRoot() {
+                  probed = false
+                  refreshHome()
+                  Thread {
+                      val ok = Root.available()
+                      val data = if (ok) Cpu.scan() else emptyList()
+                      runOnUiThread {
+                          rooted = ok
+                          clusters = data
+                          probed = true
+                          refreshHome()
+                      }
+                  }.start()
+              }
+
+              // ================= Làm mượt hệ thống (chạy được trên máy ảo) =================
+
+              private fun memInfo(): ActivityManager.MemoryInfo {
+                  val mi = ActivityManager.MemoryInfo()
+                  (getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(mi)
+                  return mi
+              }
+
+              private fun freeMb(): Long = memInfo().availMem / 1048576
+
+              /** Dọn RAM bằng root: tắt mọi tiến trình nền và xả bộ nhớ đệm. */
+              private fun cleanRoot() {
+                  Root.run("am kill-all", "sync", "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null")
+              }
+
+              /** Dọn RAM không cần root: tắt tiến trình nền của các app đã cài (trừ app hệ thống). */
+              private fun cleanNoRoot() {
+                  try {
+                      val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+                      for (a in packageManager.getInstalledApplications(0)) {
+                          if (a.packageName == packageName) continue
+                          if ((a.flags and ApplicationInfo.FLAG_SYSTEM) != 0) continue
+                          am.killBackgroundProcesses(a.packageName)
+                      }
+                  } catch (e: Exception) {
+                      // bỏ qua: một số máy ảo chặn liệt kê app
+                  }
+              }
+
+              private fun animScript(a: String, b: String, c: String) = listOf(
+                  "settings put global window_animation_scale $a",
+                  "settings put global transition_animation_scale $b",
+                  "settings put global animator_duration_scale $c"
+              ).joinToString("\n")
+
+              /** Bật/tắt giảm hiệu ứng chuyển động (0.5x). Cần root. Chạy trong luồng nền. */
+              private fun animBlocking(on: Boolean) {
+                  if (on) {
+                      if (prefs.getString("anim_orig", null) == null) {
+                          val o = Root.run(
+                              "settings get global window_animation_scale",
+                              "settings get global transition_animation_scale",
+                              "settings get global animator_duration_scale"
+                          ).lines().map { it.trim() }.filter { it.isNotEmpty() }
+                          val v = (0..2).map { i ->
+                              o.getOrNull(i)?.takeIf { x -> x.toFloatOrNull() != null } ?: "1.0"
+                          }
+                          prefs.edit().putString("anim_orig", v.joinToString("|")).apply()
+                      }
+                      Root.run(animScript("0.5", "0.5", "0.5"))
+                      prefs.edit().putBoolean("anim", true).apply()
+                  } else {
+                      val v = (prefs.getString("anim_orig", null) ?: "1.0|1.0|1.0").split("|")
+                      Root.run(animScript(v.getOrElse(0) { "1.0" }, v.getOrElse(1) { "1.0" }, v.getOrElse(2) { "1.0" }))
+                      prefs.edit().putBoolean("anim", false).remove("anim_orig").apply()
+                  }
+              }
+
+              private fun onToggle(on: Boolean) {
+                  if (!probed) {
+                      toast("Đang chờ cấp quyền root…")
+                      refreshHome()
+                      return
+                  }
+                  if (busy) {
+                      refreshHome()
+                      return
+                  }
+                  if (on) smoothOn() else smoothOff()
+              }
+
+              private fun smoothOn() {
+                  busy = true
+                  busyText = "Đang làm mượt hệ thống…"
+                  warn = ""
+                  refreshHome()
+                  Thread {
+                      val before = freeMb()
+                      var after = clusters
+                      var bad = 0
+                      if (rooted) {
+                          animBlocking(true)
+                          cleanRoot()
+                          if (clusters.isNotEmpty()) {
+                              val r = cpuApply(Mode.UNLOCK) { cur -> cur.map { Profile.select(it, Mode.UNLOCK) } }
+                              after = r.first
+                              bad = r.second
+                          }
+                      } else {
+                          cleanNoRoot()
+                      }
+                      Thread.sleep(800)
+                      val freeAfter = freeMb()
+                      prefs.edit().putBoolean("smooth", true).apply()
+                      runOnUiThread {
+                          busy = false
+                          clusters = after
+                          val sb = StringBuilder()
+                          if (bad > 0) sb.append("\n⚠ $bad cụm bị ROM từ chối hoặc ghi đè một phần.")
+                          if (!rooted) sb.append("\nChưa có root nên mới dọn RAM, chưa giảm hiệu ứng tự động được.")
+                          sb.append("\nRAM trống: $before MB → $freeAfter MB")
+                          warn = sb.toString()
+                          refreshHome()
+                      }
+                  }.start()
+              }
+
+              private fun smoothOff() {
+                  busy = true
+                  busyText = "Đang khôi phục cấu hình gốc…"
+                  warn = ""
+                  refreshHome()
+                  Thread {
+                      if (rooted) {
+                          animBlocking(false)
+                          if (prefs.getString("orig", null) != null || prefs.getInt("mode", 0) != 0) cpuRestoreBlocking()
+                      }
+                      val after = if (rooted && clusters.isNotEmpty()) Cpu.scan() else clusters
+                      prefs.edit().putBoolean("smooth", false).apply()
+                      runOnUiThread {
+                          busy = false
+                          clusters = after
+                          refreshHome()
+                      }
+                  }.start()
+              }
+
+              private fun cleanRam() {
+                  if (!probed) {
+                      toast("Đang chờ cấp quyền root…")
+                      return
+                  }
+                  if (busy) return
+                  busy = true
+                  busyText = "Đang dọn RAM…"
+                  warn = ""
+                  refreshHome()
+                  Thread {
+                      val before = freeMb()
+                      if (rooted) cleanRoot() else cleanNoRoot()
+                      Thread.sleep(800)
+                      val freeAfter = freeMb()
+                      runOnUiThread {
+                          busy = false
+                          warn = "\nRAM trống: $before MB → $freeAfter MB"
+                          refreshHome()
+                      }
+                  }.start()
+              }
+
+              private fun toggleAnim() {
+                  if (!probed) {
+                      toast("Đang chờ cấp quyền root…")
+                      return
+                  }
+                  if (!rooted) {
+                      toast("Chưa có root: hãy tự đặt 3 mục thang hoạt ảnh = 0.5x trong Tùy chọn nhà phát triển.")
+                      try {
+                          startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                      } catch (e: Exception) {
+                          // máy ảo không có màn hình này
+                      }
+                      return
+                  }
+                  if (busy) return
+                  val on = !prefs.getBoolean("anim", false)
+                  busy = true
+                  busyText = if (on) "Đang giảm hiệu ứng…" else "Đang khôi phục hiệu ứng…"
+                  warn = ""
+                  refreshHome()
+                  Thread {
+                      animBlocking(on)
+                      runOnUiThread {
+                          busy = false
+                          refreshHome()
+                      }
+                  }.start()
+              }
+
+              // ================= Chỉnh xung CPU (chỉ máy thật có cpufreq) =================
+
+              private fun applyPerf() {
+                  if (!probed) {
+                      toast("Đang chờ cấp quyền root…")
+                      return
+                  }
+                  if (!rooted) {
+                      toast("Cần quyền root để chỉnh CPU.")
+                      return
+                  }
+                  if (!hasCpu()) {
+                      toast("Máy ảo/giả lập này không cho chỉnh xung CPU.")
+                      return
+                  }
+                  runApply(Mode.PERF) { cur -> cur.map { Profile.select(it, Mode.PERF) } }
+              }
+
+              /** Áp dụng cấu hình CPU (chặn luồng, gọi trong luồng nền). Trả về cụm sau khi áp dụng và số cụm bị từ chối. */
+              private fun cpuApply(mode: Mode, pick: (List<Cluster>) -> List<Sel>): Pair<List<Cluster>, Int> {
+                  val cur = Cpu.scan()
+                  if (cur.isEmpty()) return Pair(cur, 0)
+                  // lưu cấu hình gốc ở lần áp dụng đầu tiên để còn khôi phục
+                  if (prefs.getString("orig", null) == null && prefs.getInt("mode", 0) == 0) {
+                      val orig = cur.joinToString("\n") { "${it.path}|${it.curMin}|${it.curMax}|${it.curGov}" }
+                      prefs.edit().putString("orig", orig).putString("origdev", Cpu.devMax()).apply()
+                  }
+                  val sels = pick(cur)
+                  val deep = mode == Mode.UNLOCK || mode == Mode.PERF
+                  val script = (if (deep) Cpu.deep() + "\n" else "") +
+                      Cpu.script(sels, prefs.getBoolean("lock", false))
+                  Root.run(script)
+                  val after = Cpu.scan()
+                  val bad = sels.count { s ->
+                      val a = after.find { it.path == s.c.path }
+                      a == null || !Cpu.matches(a, s)
+                  }
+                  prefs.edit().putInt("mode", mode.id).putString("script", script).apply()
+                  return Pair(after, bad)
+              }
+
+              /** Trả CPU và trần GPU/bus về cấu hình gốc (chạy trong luồng nền). */
+              private fun cpuRestoreBlocking() {
+                  val cur = Cpu.scan()
+                  val orig = prefs.getString("orig", null)
+                  val saved = orig?.lines()?.mapNotNull { l ->
+                      val f = l.split("|")
+                      if (f.size < 4) return@mapNotNull null
+                      val c = cur.find { it.path == f[0] } ?: return@mapNotNull null
+                      val mn = f[1].toLongOrNull() ?: return@mapNotNull null
+                      val mx = f[2].toLongOrNull() ?: return@mapNotNull null
+                      Sel(c, mn, mx, f[3].ifBlank { c.curGov })
+                  }?.takeIf { it.isNotEmpty() }
+                  val sels = saved ?: cur.map { Profile.select(it, Mode.UNLOCK) }
+                  val dev = Cpu.devRestore(prefs.getString("origdev", "") ?: "")
+                  Root.run(Cpu.script(sels, false) + "\n" + dev)
+                  prefs.edit().remove("script").remove("orig").remove("origdev").putInt("mode", 0).apply()
+              }
+
+              private fun runApply(mode: Mode, pick: (List<Cluster>) -> List<Sel>) {
+                  if (!rooted || !hasCpu()) {
+                      toast("Cần root và máy thật có cpufreq để chỉnh CPU.")
+                      refreshHome()
+                      return
+                  }
+                  if (busy) {
+                      refreshHome()
+                      return
+                  }
+                  busy = true
+                  busyText = "Đang áp dụng: ${mode.label}…"
+                  warn = ""
+                  refreshHome()
+                  Thread {
+                      val (after, bad) = cpuApply(mode, pick)
+                      runOnUiThread {
+                          busy = false
+                          clusters = after
+                          warn = if (bad > 0) "\n⚠ $bad cụm bị ROM từ chối hoặc ghi đè một phần." else ""
+                          refreshHome()
+                      }
+                  }.start()
+              }
+
+              // ================= Cài đặt nâng cao =================
+
+              private fun showSettings() {
+                  screen = 1
+                  gen++
+                  val box = page()
+                  box.addView(topBar("Cài đặt nâng cao"))
+                  if (clusters.isEmpty()) {
+                      box.addView(
+                          tv(
+                              "Máy ảo/giả lập này không cho chỉnh xung CPU nên không có mục chỉnh tay. " +
+                                  "Hãy dùng Mở khóa hiệu năng, Dọn RAM và Giảm hiệu ứng.", 14f, MUTED
+                          ).apply { setPadding(0, dp(16), 0, 0) }
+                      )
+                  } else {
+                      val uis = mutableListOf<Ui>()
+                      for (c in clusters) {
+                          val card = glassCard()
+                          card.addView(tv("CPU ${c.cpus.joinToString(",")}", 16f, Color.WHITE, true))
+                          val mhz = c.freqs.map { "${it / 1000} MHz" }
+                          val mn = spinner(mhz, c.freqs.near(c.curMin))
+                          val mx = spinner(mhz, c.freqs.near(c.curMax))
+                          val gv = spinner(c.govs, c.govs.indexOf(c.curGov).coerceAtLeast(0))
+                          card.addView(row("Tối thiểu", mn))
+                          card.addView(row("Tối đa", mx))
+                          card.addView(row("Governor", gv))
+                          box.addView(card, lp(MATCH, WRAP, top = 14))
+                          uis.add(Ui(c, mn, mx, gv))
+                      }
+                      box.addView(checkBox("Khóa giá trị (chống ROM ghi đè)", "lock", false), lp(MATCH, WRAP, top = 14))
+                      box.addView(checkBox("Tự áp dụng khi khởi động máy", "boot", true), lp(MATCH, WRAP))
+                      val applyBtn = button("ÁP DỤNG TÙY CHỈNH") {
+                          val sels = uis.map { u ->
+                              val a = u.c.freqs[u.min.selectedItemPosition]
+                              val b = u.c.freqs[u.max.selectedItemPosition]
+                              Sel(u.c, a, maxOf(a, b), u.c.govs[u.gov.selectedItemPosition])
+                          }
+                          runApply(Mode.CUSTOM) { sels }
+                          showHome()
+                      }
+                      box.addView(applyBtn, lp(MATCH, WRAP, top = 18))
+                  }
+                  setScreen(box)
+              }
+
+              private fun spinner(items: List<String>, sel: Int) = Spinner(this).apply {
+                  val ad = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item, items)
+                  ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                  adapter = ad
+                  setSelection(sel)
+              }
+
+              private fun row(label: String, sp: Spinner) = LinearLayout(this).apply {
+                  gravity = Gravity.CENTER_VERTICAL
+                  addView(tv(label, 14f, MUTED), lp(0, WRAP, 1f))
+                  addView(sp, lp(0, WRAP, 2f))
+              }
+
+              private fun checkBox(label: String, key: String, def: Boolean) = CheckBox(this).apply {
+                  text = label
+                  setTextColor(Color.WHITE)
+                  isChecked = prefs.getBoolean(key, def)
+                  setOnCheckedChangeListener { _, b -> prefs.edit().putBoolean(key, b).apply() }
+              }
+
+              private fun button(label: String, f: () -> Unit) = tv(label, 15f, Color.WHITE, true).apply {
+                  gravity = Gravity.CENTER
+                  setPadding(dp(16), dp(14), dp(16), dp(14))
+                  background = GradientDrawable(
+                      GradientDrawable.Orientation.LEFT_RIGHT,
+                      intArrayOf(clr(0xFF7C3AED), clr(0xFFC026D3))
+                  ).apply { cornerRadius = dp(16).toFloat() }
+                  setOnClickListener { f() }
+              }
+
+              // ================= Theo dõi hiệu năng =================
+
+              private fun makeRow(parent: LinearLayout, label: String, top: Int): CoreRow {
+                  val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  head.addView(tv(label, 14f, Color.WHITE, true), lp(0, WRAP, 1f))
+                  val value = tv("--", 14f, MUTED)
+                  head.addView(value)
+                  val bar = LinearLayout(this).apply {
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(4).toFloat()
+                          setColor(clr(0x33FFFFFF))
+                      }
+                  }
+                  val fill = View(this).apply {
+                      background = GradientDrawable(
+                          GradientDrawable.Orientation.LEFT_RIGHT,
+                          intArrayOf(clr(0xFF7C3AED), clr(0xFFE879F9))
+                      ).apply { cornerRadius = dp(4).toFloat() }
+                  }
+                  val rest = View(this)
+                  bar.addView(fill, LinearLayout.LayoutParams(0, MATCH, 0f))
+                  bar.addView(rest, LinearLayout.LayoutParams(0, MATCH, 100f))
+                  parent.addView(head, lp(MATCH, WRAP, top = top))
+                  parent.addView(bar, lp(MATCH, dp(8), top = 6))
+                  return CoreRow(value, fill, rest)
+              }
+
+              private fun setBar(r: CoreRow, pct: Float) {
+                  val a = r.fill.layoutParams as LinearLayout.LayoutParams
+                  a.weight = pct
+                  r.fill.layoutParams = a
+                  val b = r.rest.layoutParams as LinearLayout.LayoutParams
+                  b.weight = 100f - pct
+                  r.rest.layoutParams = b
+              }
+
+              private fun showMonitor() {
+                  screen = 2
+                  gen++
+                  rows.clear()
+                  lastStat.clear()
+                  val box = page()
+                  box.addView(topBar("Theo dõi hiệu năng"))
+
+                  val ramCard = glassCard()
+                  ramCard.addView(tv("Bộ nhớ (RAM)", 16f, Color.WHITE, true))
+                  ramRow = makeRow(ramCard, "Đang dùng", 10)
+                  box.addView(ramCard, lp(MATCH, WRAP, top = 14))
+
+                  val cpuCard = glassCard()
+                  cpuCard.addView(tv("Tải CPU theo nhân", 16f, Color.WHITE, true))
+                  val hint = tv("Đang đo…", 13f, MUTED).apply { setPadding(0, dp(8), 0, 0) }
+                  cpuCard.addView(hint)
+                  val cores = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  cpuCard.addView(cores)
+                  cpuHint = hint
+                  coresBox = cores
+                  box.addView(cpuCard, lp(MATCH, WRAP, top = 14))
+
+                  setScreen(box)
+                  updateRam()
+                  startPoll()
+              }
+
+              private fun updateRam() {
+                  val r = ramRow ?: return
+                  val mi = memInfo()
+                  val tot = mi.totalMem / 1048576
+                  val used = tot - mi.availMem / 1048576
+                  r.value.text = "$used / $tot MB"
+                  setBar(r, if (tot > 0) (used * 100f / tot).coerceIn(0f, 100f) else 0f)
+              }
+
+              private fun startPoll() {
+                  if (screen == 2 && resumed) poll(++gen)
+              }
+
+              private fun poll(g: Int) {
+                  if (g != gen) return
+                  Thread {
+                      // /proc/stat đọc thẳng được trên một số máy ảo; nếu không thì dùng root
+                      val stat = try {
+                          File("/proc/stat").readText()
+                      } catch (e: Exception) {
+                          ""
+                      }
+                      val needRoot = rooted && (stat.isBlank() || hasCpu())
+                      val extra = if (needRoot) {
+                          Root.run((if (stat.isBlank()) "cat /proc/stat\n" else "") + (if (hasCpu()) FREQ else ""))
+                      } else ""
+                      val all = stat + "\n" + extra
+
+                      val usage = sortedMapOf<Int, Int>()
+                      val freq = HashMap<Int, Long>()
+                      var gotStat = false
+                      for (l in all.lines()) {
+                          val p = l.trim().split(WS)
+                          if (p.size >= 3 && p[0] == "F") {
+                              val n = p[1].toIntOrNull()
+                              val f = p[2].toLongOrNull()
+                              if (n != null && f != null) freq[n] = f
+                          } else if (p.size >= 8 && p[0].length > 3 && p[0].startsWith("cpu") && p[0][3].isDigit()) {
+                              val n = p[0].substring(3).toIntOrNull() ?: continue
+                              gotStat = true
+                              val v = p.drop(1).take(8).map { it.toLongOrNull() ?: 0L }
+                              val total = v.sum()
+                              val idle = v[3] + v[4]
+                              val prev = lastStat[n]
+                              lastStat[n] = Pair(total, idle)
+                              if (prev != null && total > prev.first) {
+                                  val busyPart = (total - prev.first) - (idle - prev.second)
+                                  usage[n] = (100L * busyPart / (total - prev.first)).toInt().coerceIn(0, 100)
+                              }
+                          }
+                      }
+                      runOnUiThread {
+                          if (g == gen && screen == 2) {
+                              updateRam()
+                              val boxCores = coresBox
+                              if (boxCores != null) {
+                                  for ((n, u) in usage) {
+                                      val r = rows.getOrPut(n) { makeRow(boxCores, "CPU$n", 12) }
+                                      val fq = freq[n]
+                                      r.value.text = if (fq != null) "$u% • ${fq / 1000} MHz" else "$u%"
+                                      setBar(r, u.toFloat())
+                                  }
+                              }
+                              cpuHint?.apply {
+                                  if (usage.isNotEmpty()) {
+                                      visibility = View.GONE
+                                  } else {
+                                      visibility = View.VISIBLE
+                                      text = if (gotStat) "Đang đo…" else "Cần quyền root để xem tải CPU theo từng nhân."
+                                  }
+                              }
+                              handler.postDelayed({ poll(g) }, 1500)
+                          }
+                      }
+                  }.start()
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/cpuunlock
+          cat > proj/app/src/main/java/com/example/cpuunlock/Profile.kt <<'EOF'
+          package com.example.cpuunlock
+
+          enum class Mode(val id: Int, val label: String) {
+              UNLOCK(1, "Mở khóa hiệu năng"),
+              PERF(2, "Tối ưu CPU"),
+              CUSTOM(5, "Tùy chỉnh");
+
+              companion object {
+                  fun of(id: Int): Mode? = values().firstOrNull { it.id == id }
+              }
+          }
+
+          object Profile {
+              private val BALANCED = listOf("schedutil", "walt", "interactive", "ondemand", "conservative")
+
+              private fun gov(c: Cluster, prefer: List<String>): String =
+                  prefer.firstOrNull { it in c.govs } ?: c.curGov
+
+              fun select(c: Cluster, m: Mode): Sel {
+                  val f = c.freqs
+                  val top = maxOf(f.last(), c.hwMax)
+                  return when (m) {
+                      // gỡ mọi giới hạn: dải tần đầy đủ, governor cân bằng
+                      Mode.UNLOCK -> Sel(c, f.first(), top, gov(c, BALANCED))
+                      // khoá ở tần số cao nhất
+                      Mode.PERF -> Sel(c, f.last(), top, gov(c, listOf("performance")))
+                      Mode.CUSTOM -> Sel(c, c.curMin, c.curMax, c.curGov)
+                  }
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/cpuunlock
+          cat > proj/app/src/main/java/com/example/cpuunlock/Root.kt <<'EOF'
+          package com.example.cpuunlock
+
+          /** Chạy lệnh shell với quyền root qua `su`. */
+          object Root {
+              fun run(vararg cmds: String): String = try {
+                  val p = ProcessBuilder("su").redirectErrorStream(true).start()
+                  p.outputStream.bufferedWriter().use { w ->
+                      for (c in cmds) w.write(c + "\n")
+                      w.write("exit\n")
+                  }
+                  val out = p.inputStream.bufferedReader().readText()
+                  p.waitFor()
+                  out.trim()
+              } catch (e: Exception) {
+                  ""
+              }
+
+              fun available(): Boolean = run("id").contains("uid=0")
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/cpuunlock
+          cat > proj/app/src/main/java/com/example/cpuunlock/Views.kt <<'EOF'
+          package com.example.cpuunlock
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.LinearGradient
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RadialGradient
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.view.View
+          import kotlin.math.cos
+          import kotlin.math.sin
+
+          /** Đổi mã màu 0xAARRGGBB (Long) sang Int. */
+          fun clr(v: Long): Int = v.toInt()
+
+          /** Nền kiểu kính mờ: bo góc + viền sáng + nền trong suốt. */
+          fun glass(ctx: Context, radiusDp: Int, stroke: Int, fill1: Int, fill2: Int = fill1): GradientDrawable {
+              val d = ctx.resources.displayMetrics.density
+              return GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(fill1, fill2)).apply {
+                  cornerRadius = radiusDp * d
+                  setStroke(maxOf(1, (1.5f * d).toInt()), stroke)
+              }
+          }
+
+          enum class Glyph { BOLT, GAUGE, THERMO, BATTERY, BARS, GEAR, LOCKCHIP, RAM }
+
+          /** Icon vẽ bằng Canvas (không cần file ảnh). */
+          class IconView(ctx: Context, private val kind: Glyph, private val color: Int) : View(ctx) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              override fun onDraw(canvas: Canvas) {
+                  val s = minOf(width, height).toFloat()
+                  canvas.save()
+                  canvas.translate((width - s) / 2f, (height - s) / 2f)
+                  p.color = color
+                  p.shader = null
+                  p.strokeCap = Paint.Cap.ROUND
+                  p.strokeJoin = Paint.Join.ROUND
+                  when (kind) {
+                      Glyph.BOLT -> {
+                          p.style = Paint.Style.FILL
+                          val path = Path()
+                          path.moveTo(.58f * s, .04f * s)
+                          path.lineTo(.18f * s, .56f * s)
+                          path.lineTo(.46f * s, .56f * s)
+                          path.lineTo(.38f * s, .96f * s)
+                          path.lineTo(.82f * s, .38f * s)
+                          path.lineTo(.54f * s, .38f * s)
+                          path.close()
+                          p.shader = LinearGradient(0f, 0f, s, s, clr(0xFFF5D0FE), color, Shader.TileMode.CLAMP)
+                          canvas.drawPath(path, p)
+                          p.shader = null
+                      }
+                      Glyph.GAUGE -> {
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .1f * s
+                          canvas.drawArc(RectF(.1f * s, .12f * s, .9f * s, .92f * s), 150f, 240f, false, p)
+                          p.style = Paint.Style.FILL
+                          canvas.drawCircle(.5f * s, .62f * s, .07f * s, p)
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .08f * s
+                          canvas.drawLine(.5f * s, .62f * s, .72f * s, .36f * s, p)
+                      }
+                      Glyph.THERMO -> {
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .09f * s
+                          canvas.drawRoundRect(RectF(.34f * s, .06f * s, .58f * s, .66f * s), .12f * s, .12f * s, p)
+                          p.style = Paint.Style.FILL
+                          canvas.drawCircle(.46f * s, .78f * s, .17f * s, p)
+                          canvas.drawRect(.42f * s, .34f * s, .50f * s, .72f * s, p)
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .06f * s
+                          for (i in 0..2) {
+                              val y = (.16f + i * .14f) * s
+                              canvas.drawLine(.68f * s, y, .84f * s, y, p)
+                          }
+                      }
+                      Glyph.BATTERY -> {
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .08f * s
+                          canvas.drawRoundRect(RectF(.24f * s, .14f * s, .76f * s, .94f * s), .1f * s, .1f * s, p)
+                          p.style = Paint.Style.FILL
+                          canvas.drawRoundRect(RectF(.4f * s, .04f * s, .6f * s, .14f * s), .03f * s, .03f * s, p)
+                          canvas.drawRoundRect(RectF(.34f * s, .44f * s, .66f * s, .84f * s), .04f * s, .04f * s, p)
+                      }
+                      Glyph.BARS -> {
+                          p.style = Paint.Style.FILL
+                          val r = .04f * s
+                          canvas.drawRoundRect(RectF(.06f * s, .58f * s, .30f * s, .94f * s), r, r, p)
+                          canvas.drawRoundRect(RectF(.38f * s, .36f * s, .62f * s, .94f * s), r, r, p)
+                          canvas.drawRoundRect(RectF(.70f * s, .08f * s, .94f * s, .94f * s), r, r, p)
+                      }
+                      Glyph.GEAR -> {
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .12f * s
+                          canvas.drawCircle(.5f * s, .5f * s, .26f * s, p)
+                          p.strokeWidth = .13f * s
+                          p.strokeCap = Paint.Cap.BUTT
+                          for (i in 0 until 8) {
+                              val a = i * Math.PI / 4
+                              val ca = cos(a).toFloat()
+                              val sa = sin(a).toFloat()
+                              canvas.drawLine(
+                                  .5f * s + ca * .34f * s, .5f * s + sa * .34f * s,
+                                  .5f * s + ca * .45f * s, .5f * s + sa * .45f * s, p
+                              )
+                          }
+                      }
+                      Glyph.RAM -> {
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .08f * s
+                          canvas.drawRoundRect(RectF(.06f * s, .24f * s, .94f * s, .66f * s), .06f * s, .06f * s, p)
+                          p.style = Paint.Style.FILL
+                          for (i in 0..2) {
+                              val x = (.2f + i * .24f) * s
+                              canvas.drawRect(x, .35f * s, x + .14f * s, .55f * s, p)
+                          }
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .06f * s
+                          for (i in 0..4) {
+                              val x = (.16f + i * .17f) * s
+                              canvas.drawLine(x, .72f * s, x, .86f * s, p)
+                          }
+                      }
+                      Glyph.LOCKCHIP -> {
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .06f * s
+                          canvas.drawRoundRect(RectF(.2f * s, .2f * s, .8f * s, .8f * s), .12f * s, .12f * s, p)
+                          for (i in 0..2) {
+                              val t = (.34f + i * .16f) * s
+                              canvas.drawLine(t, .06f * s, t, .2f * s, p)
+                              canvas.drawLine(t, .8f * s, t, .94f * s, p)
+                              canvas.drawLine(.06f * s, t, .2f * s, t, p)
+                              canvas.drawLine(.8f * s, t, .94f * s, t, p)
+                          }
+                          p.style = Paint.Style.FILL
+                          canvas.drawRoundRect(RectF(.39f * s, .5f * s, .61f * s, .68f * s), .03f * s, .03f * s, p)
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = .04f * s
+                          canvas.drawArc(RectF(.42f * s, .36f * s, .58f * s, .58f * s), 180f, 180f, false, p)
+                      }
+                  }
+                  canvas.restore()
+              }
+          }
+
+          /** Hình vi xử lý phát sáng ở thẻ đầu trang. */
+          class ChipHero(ctx: Context) : View(ctx) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              init {
+                  setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val s = minOf(width, height).toFloat()
+                  canvas.save()
+                  canvas.translate((width - s) / 2f, (height - s) / 2f)
+
+                  // vầng sáng
+                  p.style = Paint.Style.FILL
+                  p.shader = RadialGradient(s / 2f, s / 2f, s * .5f, clr(0x77A855F7), clr(0x00A855F7), Shader.TileMode.CLAMP)
+                  canvas.drawCircle(s / 2f, s / 2f, s * .5f, p)
+                  p.shader = null
+
+                  // chân chip
+                  p.style = Paint.Style.STROKE
+                  p.strokeCap = Paint.Cap.ROUND
+                  p.strokeWidth = .028f * s
+                  p.color = clr(0xFFC084FC)
+                  for (i in 0..4) {
+                      val t = (.32f + i * .09f) * s
+                      canvas.drawLine(t, .14f * s, t, .26f * s, p)
+                      canvas.drawLine(t, .74f * s, t, .86f * s, p)
+                      canvas.drawLine(.14f * s, t, .26f * s, t, p)
+                      canvas.drawLine(.74f * s, t, .86f * s, t, p)
+                  }
+
+                  // thân chip
+                  val b = RectF(.24f * s, .24f * s, .76f * s, .76f * s)
+                  p.style = Paint.Style.FILL
+                  p.shader = LinearGradient(b.left, b.top, b.right, b.bottom, clr(0xFF1E1B4B), clr(0xFF5B21B6), Shader.TileMode.CLAMP)
+                  canvas.drawRoundRect(b, .08f * s, .08f * s, p)
+                  p.shader = null
+
+                  p.style = Paint.Style.STROKE
+                  p.strokeWidth = .03f * s
+                  p.color = clr(0xFFE9D5FF)
+                  p.setShadowLayer(.05f * s, 0f, 0f, clr(0xFFA855F7))
+                  canvas.drawRoundRect(b, .08f * s, .08f * s, p)
+                  p.clearShadowLayer()
+
+                  // chữ CPU
+                  p.style = Paint.Style.FILL
+                  p.color = Color.WHITE
+                  p.textSize = .2f * s
+                  p.textAlign = Paint.Align.CENTER
+                  p.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
+                  canvas.drawText("CPU", s / 2f, s / 2f + .07f * s, p)
+                  canvas.restore()
+              }
+          }
+
+          /** Công tắc bật/tắt tự vẽ, đúng kiểu thiết kế (không phụ thuộc theme). */
+          class ToggleView(ctx: Context) : View(ctx) {
+              var checked: Boolean = false
+                  set(v) {
+                      field = v
+                      invalidate()
+                  }
+              var onChange: ((Boolean) -> Unit)? = null
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              init {
+                  setOnClickListener {
+                      checked = !checked
+                      onChange?.invoke(checked)
+                  }
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  p.style = Paint.Style.FILL
+                  if (checked) {
+                      p.shader = LinearGradient(0f, 0f, w, 0f, clr(0xFF7C3AED), clr(0xFFA855F7), Shader.TileMode.CLAMP)
+                  } else {
+                      p.shader = null
+                      p.color = clr(0xFF3B3558)
+                  }
+                  canvas.drawRoundRect(RectF(0f, 0f, w, h), h / 2f, h / 2f, p)
+                  p.shader = null
+                  p.color = Color.WHITE
+                  val r = h / 2f - h * .12f
+                  val cx = if (checked) w - h / 2f else h / 2f
+                  canvas.drawCircle(cx, h / 2f, r, p)
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/res/drawable-v26
+          cat > proj/app/src/main/res/drawable-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_fg" />
+          </adaptive-icon>
+          EOF
+          mkdir -p proj/app/src/main/res/drawable
+          cat > proj/app/src/main/res/drawable/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:drawable="@drawable/ic_launcher_bg" />
+              <item android:drawable="@drawable/ic_launcher_fg" />
+          </layer-list>
+          EOF
+          mkdir -p proj/app/src/main/res/drawable
+          cat > proj/app/src/main/res/drawable/ic_launcher_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#150836"
+                  android:pathData="M0,0h108v108h-108z" />
+          </vector>
+          EOF
+          mkdir -p proj/app/src/main/res/drawable
+          cat > proj/app/src/main/res/drawable/ic_launcher_fg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:strokeColor="#C084FC"
+                  android:strokeWidth="3"
+                  android:strokeLineCap="round"
+                  android:pathData="M46,30v8M54,30v8M62,30v8M46,70v8M54,70v8M62,70v8M30,46h8M30,54h8M30,62h8M70,46h8M70,54h8M70,62h8" />
+              <path
+                  android:fillColor="#7C3AED"
+                  android:pathData="M43,38h22a5,5 0 0,1 5,5v22a5,5 0 0,1 -5,5h-22a5,5 0 0,1 -5,-5v-22a5,5 0 0,1 5,-5z" />
+              <path
+                  android:fillColor="#150836"
+                  android:pathData="M46,44h16a2,2 0 0,1 2,2v16a2,2 0 0,1 -2,2h-16a2,2 0 0,1 -2,-2v-16a2,2 0 0,1 2,-2z" />
+              <path
+                  android:fillColor="#F5D0FE"
+                  android:pathData="M49,54h10v9h-10z" />
+              <path
+                  android:strokeColor="#F5D0FE"
+                  android:strokeWidth="2"
+                  android:pathData="M51.5,54v-2.5a2.5,2.5 0 0,1 5,0v2.5" />
+          </vector>
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+          cache-disabled: true
+      - name: Build APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CpuUnlock-apk
+          path: proj/app/build/outputs/apk/debug/*.apk
